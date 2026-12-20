@@ -1,1 +1,2 @@
 google-genai==3.12.0
+psycopg[binary]==3.3.10

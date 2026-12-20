@@ -26,12 +26,14 @@ voice note, or drop in a lab report, prescription or scan. Built for the course
 | Privacy guard | Automatic | Phone, email and Aadhaar numbers removed from typed text; the AI is told never to repeat personal details from files (data leakage) | IV |
 | Bias rule | Automatic | System prompt forbids assumptions from gender, religion, caste, region or income | IV |
 | Login | Email and a 6-digit code | Only logged-in people can use the AI quota | – |
-| Saved chats | List on the left (☰ on phones): open, 📌 pin, ✏️ rename or 🗑️ delete | Conversation memory: a reopened chat sends its earlier turns back as context; kept encrypted in the user's own browser | II, IV |
+| Saved chats | List on the left (☰ on phones): open, 📌 pin, ✏️ rename or 🗑️ delete | Conversation memory: a reopened chat sends its earlier turns back as context; saved encrypted to the user's account, so it shows up on any device | II, IV |
 
 ## Setup
 
+In the `mediguide` folder:
+
 ```powershell
-pip install google-genai
+pip install -r requirements.txt
 ```
 
 MediGuide uses the same free Gemini key as PromptCoach (the `GEMINI_API_KEY` environment
@@ -68,6 +70,20 @@ in the terminal instead, which is fine at home.
 After editing the script, deploy it again (**Deploy > Manage deployments**, edit, **New
 version**); until then the old version keeps running. The URL stays the same.
 
+### Database for saved chats
+
+Saved chats are kept in a free [Neon](https://neon.com) Postgres database, so they follow each
+user to any device. Neon's free plan needs no card and doesn't pause idle projects.
+
+1. Sign up at https://neon.com with GitHub or Google.
+2. Create a project. Pick the region **AWS Asia Pacific (Singapore)**, next to the Render server.
+3. On the project's dashboard click **Connect** and copy the connection string (it starts with
+   `postgresql://`).
+4. Set `DATABASE_URL` to it on Render (see *Deploy on Render*). MediGuide makes its table by itself.
+
+Without `DATABASE_URL` everything else works, but chats aren't saved. To save chats at home
+too, set it the same way as the Gemini key.
+
 ## Run
 
 In the `mediguide` folder:
@@ -100,7 +116,8 @@ python app.py --test
    ```
 
 4. On the service's **Environment** page, add `MAIL_URL` and `MAIL_KEY` (see *Email for login
-   codes*). Render makes `SESSION_SECRET` by itself.
+   codes*) and `DATABASE_URL` (see *Database for saved chats*). Render makes `SESSION_SECRET`
+   by itself.
 
 Don't add a card on Render: without one, going over a free limit pauses the site until next
 month instead of billing you.
@@ -111,15 +128,15 @@ visitors, and the next visit takes about a minute to wake it.
 ## How it works
 
 - `app.py` holds the prompts, the safety checks, the login, the Gemini calls and a small web
-  server (Python standard library only). `index.html` is the chat page and `login.html` the
-  login page.
+  server (Python standard library, plus psycopg for the chat database). `index.html` is the chat
+  page and `login.html` the login page.
 - **Login:** the server makes a 6-digit code that works once, for 10 minutes, with 5 guesses,
   and `mail_script.gs` emails it from your Gmail. Then the server sets a cookie signed with
   `SESSION_SECRET` that lasts 7 days. No passwords or user list are stored.
-- **Saved chats** stay in each user's own browser (`localStorage`), one item per chat, encrypted
-  with AES-GCM. The key comes from the server, made from `SESSION_SECRET` and the email, so
-  someone else using the same browser can't read them, and the server stores nothing. Files and
-  voice notes aren't saved, only their names.
+- **Saved chats** are kept in the Neon database, one row per chat, under a name signed from
+  the email (the database never sees email addresses). The browser encrypts each chat with
+  AES-GCM before sending it, using a key the server makes from `SESSION_SECRET` and the email,
+  so the database only holds locked data. Files and voice notes aren't saved, only their names.
 - Every typed message first goes through the **privacy guard** and the **emergency check** in
   Python. Emergency numbers appear immediately, before the AI answers.
 - **Files and voice notes** go to Gemini with the message. The browser turns voice notes into
@@ -138,10 +155,10 @@ visitors, and the next visit takes about a minute to wake it.
   languages the AI's own safety rules are the only layer.
 - Files are sent with one message only. Follow-up questions rely on the AI's earlier answer.
 - Logging out clears the cookie in that browser; a copied cookie keeps working until it expires.
-- Saved chats live in one browser: they don't follow you to another device, and clearing the
-  browser's data for the site deletes them. A browser keeps about 5 MB per site, roughly 100
-  long chats. Render's free plan has no storage that lasts (its files reset on every restart
-  and its free database is deleted after 30 days), which is why chats aren't kept on the server.
+- Each user can save about 20 MB of chats (hundreds of long chats). The chat list downloads every
+  chat in full; Neon's free plan moves 5 GB a month, plenty for a class project.
+- Render's own free database is deleted after 30 days and its disk resets on every restart,
+  which is why the chats live on Neon.
 - If `SESSION_SECRET` changes, chats saved before can't be opened any more. At home it changes
   on every restart unless you set it yourself.
 - Gmail lets the script send 100 login codes a day. People who log in see the Gmail address

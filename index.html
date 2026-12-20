@@ -204,8 +204,8 @@
 <body>
 <nav id="side" aria-label="Saved chats">
   <div class="side-top">Your chats <button type="button" class="icon" id="close-side" aria-label="Close the chat list">✕</button></div>
-  <div id="chats"></div>
-  <p class="side-note">🔒 Saved only in this browser. Others who use it can't read your chats.</p>
+  <div id="chats"><p class="empty">Loading your chats…</p></div>
+  <p class="side-note" id="side-note">🔒 Saved to your account, encrypted. Log in on any device to see them.</p>
 </nav>
 <div class="app">
 <header>
@@ -443,36 +443,40 @@ async function sendMessage(text) {
   busy = false; updateSend(); input.focus();
 }
 
-// --- Saved chats: kept only in this browser, one localStorage item per chat, locked (AES-GCM) with a key
-// the server makes for the logged-in email, so other people using this browser can't read them.
-// shortcut: a browser keeps about 5 MB per site (roughly 100 long chats); move to IndexedDB if people run out.
-const KEY_HEX = "{{chatkey}}";  // 64 hex digits from the server: the first half is the key, the second names the items
-const PREFIX = `mediguide-chat-${KEY_HEX.slice(32)}-`;
+// --- Saved chats: kept on the server under the user's account, so they show up on any device.
+// Each chat is locked here first (AES-GCM) with a key the server makes for the logged-in email,
+// so the database only ever holds locked data.
+const KEY_HEX = "{{chatkey}}";  // 64 hex digits from the server
 // Made inside an async function, so a browser without WebCrypto only loses saving, not the whole page.
 const key = (async () => crypto.subtle.importKey("raw",
-  Uint8Array.from(KEY_HEX.slice(0, 32).match(/../g), h => parseInt(h, 16)), "AES-GCM", false, ["encrypt", "decrypt"]))();
+  Uint8Array.from(KEY_HEX.match(/../g), h => parseInt(h, 16)), "AES-GCM", false, ["encrypt", "decrypt"]))();
 let chats = [], current = null;  // current: the saved chat on screen, or null for a new one
-let saving = Promise.resolve();  // writes run one at a time, in order, so an older copy never lands last
+let saving = Promise.resolve();  // changes go to the server one at a time, in order, so an older copy never lands last
 
+async function chatStore(ask) {  // the server's saved chats; throws with its reason if it refuses
+  const res = await fetch("/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(ask) });
+  const answer = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(answer.error || `server error ${res.status}`);
+  return answer;
+}
 function later(job) {
-  saving = saving.then(job).catch(() => notice("Couldn't save this chat in your browser. If its storage is full, delete some old chats."));
+  saving = saving.then(job).catch(err => notice(`Couldn't update your saved chats: ${err.message}`));
 }
 function storeChat(c) {
   later(async () => {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await key, new TextEncoder().encode(JSON.stringify(c)));
-    localStorage.setItem(PREFIX + c.id, await base64(new Blob([iv, data])));
+    await chatStore({ do: "save", id: c.id, data: await base64(new Blob([iv, data])) });
   });
 }
 async function loadChats() {
   const found = [];
-  for (const name of Object.keys(localStorage)) {
-    if (!name.startsWith(PREFIX)) continue;
+  for (const locked of (await chatStore({ do: "list" })).chats) {
     try {
-      const bytes = Uint8Array.from(atob(localStorage.getItem(name)), ch => ch.charCodeAt(0));
+      const bytes = Uint8Array.from(atob(locked), ch => ch.charCodeAt(0));
       const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, await key, bytes.slice(12));
       found.push(JSON.parse(new TextDecoder().decode(plain)));
-    } catch {}  // a damaged item is skipped, so the other chats still open
+    } catch {}  // a damaged chat is skipped, so the others still open
   }
   return found;
 }
@@ -526,7 +530,7 @@ function deleteChat(c) {
   if (c === current && (busy || recorder)) return;  // its reply is still coming in
   if (!confirm(`Delete "${c.title}"? This can't be undone.`)) return;
   chats.splice(chats.indexOf(c), 1);
-  later(() => localStorage.removeItem(PREFIX + c.id));
+  later(() => chatStore({ do: "delete", id: c.id }));
   if (c === current) newChat(); else showChats();
 }
 function showList(open) {  // the drawer on small screens
@@ -684,8 +688,10 @@ $("chats").onclick = e => {
 $("menu").onclick = () => { showList(true); $("close-side").focus(); };
 $("close-side").onclick = () => { showList(false); $("menu").focus(); };
 document.body.addEventListener("click", e => { if (e.target === document.body) showList(false); });  // the dimmed page beside the drawer
-// The list is read once at start; a chat begun before it finishes is kept, since push adds to it.
-loadChats().then(found => chats.push(...found)).catch(() => {}).then(showChats);
+// The list is read once at start; a chat begun before it arrives is kept, since push adds to it.
+loadChats().then(found => chats.push(...found))
+  .catch(err => { $("side-note").textContent = `⚠️ Couldn't load your saved chats: ${err.message}`; })
+  .then(showChats);
 $("logout").onclick = async () => {
   await fetch("/auth/logout", { method: "POST" }).catch(() => {});
   location.replace("/");

@@ -12,8 +12,8 @@ Besides normal health questions it has these extras:
   Files: drag in (or attach) lab reports, prescriptions and scans as photos, PDFs or text.
   Voice notes: describe the problem out loud; the browser records it and the AI listens.
   Login: a 6-digit code sent by email, then a signed cookie (no passwords, no user database).
-  Saved chats: each user's chats stay in their own browser, locked with a key from this server;
-    they can be opened again, renamed, pinned and deleted.
+  Saved chats: kept under each user's account in a free Neon Postgres database, so they show up on
+    any device; locked in the browser first. They can be opened again, renamed, pinned and deleted.
   Privacy guard: phone, email and Aadhaar numbers are removed from typed text before it reaches the AI.
   Emergency check: crisis words show the 112 / 108 / Tele-MANAS numbers at once.
   Replies in English, Hindi, Kannada, Tamil or Telugu.
@@ -70,6 +70,14 @@ EMAIL_RE = re.compile(r"[\w.+'-]{1,64}@[\w-]+(\.[\w-]+)+", re.ASCII)
 codes = {}  # email -> {"hash", "expires", "tries", "sent"}; lost on restart, which only means asking again
 sent_times = []  # when codes were sent, for CODES_PER_HOUR
 lock = threading.Lock()  # requests are answered in parallel threads
+
+# Saved chats live in a free Neon Postgres database (DATABASE_URL, see README), one row per chat.
+# The browser locks each chat before sending it, so the database only ever holds locked data.
+DATABASE_URL = os.environ.get("DATABASE_URL")
+MAX_CHAT_CHARS = 2_000_000    # one locked chat
+MAX_USER_CHARS = 20_000_000   # all of one user's chats, so nobody can fill the free database
+CHAT_ID_RE = re.compile(r"[0-9a-z]{1,40}")
+table_made = False
 
 # Role instruction + safety rules: who the bot is and what it must never do.
 SYSTEM = """You are MediGuide, an AI health educator. You explain medical topics in clear,
@@ -366,6 +374,47 @@ def chat_key(email):
     return sign(f"chats|{email}")
 
 
+def chat_owner(email):
+    """The name a user's chats are stored under, so the database never sees email addresses."""
+    return sign(f"owner|{email}")
+
+
+def database():
+    """A connection to the chat database; makes the chats table the first time."""
+    global table_made
+    import psycopg  # only needed once DATABASE_URL is set; Render installs it from requirements.txt
+    db = psycopg.connect(DATABASE_URL, connect_timeout=20)
+    if not table_made:
+        db.execute("CREATE TABLE IF NOT EXISTS chats (owner text, id text, data text NOT NULL, PRIMARY KEY (owner, id))")
+        db.commit()
+        table_made = True
+    return db
+
+
+# shortcut: the list sends every chat in full, fine for a class project; split titles from messages
+# if people keep hundreds of chats (Neon's free plan moves 5 GB a month).
+def list_chats(owner):
+    with database() as db:
+        return [data for (data,) in db.execute("SELECT data FROM chats WHERE owner = %s", (owner,))]
+
+
+def save_chat(owner, chat_id, data):
+    """Store one chat, replacing its older copy; False if that would take the user past MAX_USER_CHARS."""
+    with database() as db:
+        (others,) = db.execute("SELECT coalesce(sum(length(data)), 0) FROM chats WHERE owner = %s AND id <> %s",
+                               (owner, chat_id)).fetchone()
+        if others + len(data) > MAX_USER_CHARS:
+            return False
+        db.execute("INSERT INTO chats VALUES (%s, %s, %s) ON CONFLICT (owner, id) DO UPDATE SET data = excluded.data",
+                   (owner, chat_id, data))
+    return True
+
+
+def delete_chat(owner, chat_id):
+    with database() as db:
+        db.execute("DELETE FROM chats WHERE owner = %s AND id = %s", (owner, chat_id))
+
+
 def cookie(value, max_age):
     secure = "; Secure" if ON_SERVER else ""  # Render serves HTTPS; at home it's plain http://localhost
     return f"session={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
@@ -485,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         routes = {"/auth/code": self.post_code, "/auth/verify": self.post_verify,
-                  "/auth/logout": self.post_logout, "/chat": self.post_chat}
+                  "/auth/logout": self.post_logout, "/chat": self.post_chat, "/chats": self.post_chats}
         if self.path not in routes:
             return self.send_error(404)
         routes[self.path]()
@@ -545,6 +594,35 @@ class Handler(BaseHTTPRequestHandler):
         # shortcut: sessions are signed cookies, not stored, so logging out only clears this browser's
         # cookie and a copied cookie works until it expires. Keep a list of sessions if that matters.
         self.send_json(200, {"ok": True}, cookie("", 0))
+
+    def post_chats(self):
+        """The logged-in user's saved chats: {"do": "list"}, {"do": "save", "id", "data"} or {"do": "delete", "id"}."""
+        email = session_email(self.headers.get("Cookie"))
+        if not email:
+            return self.send_json(401, {"error": "Please log in again."})
+        if not DATABASE_URL:
+            return self.send_json(503, {"error": "Saving chats isn't set up on this server yet."})
+        try:
+            ask = self.read_json(MAX_CHAT_CHARS + 1000)
+        except ValueError:
+            return self.send_json(400, {"error": "Bad request."})
+        do, chat_id, data = ask.get("do"), ask.get("id"), ask.get("data")
+        valid_id = isinstance(chat_id, str) and CHAT_ID_RE.fullmatch(chat_id)
+        valid_data = isinstance(data, str) and 0 < len(data) <= MAX_CHAT_CHARS
+        if not (do == "list" or (do == "delete" and valid_id) or (do == "save" and valid_id and valid_data)):
+            return self.send_json(400, {"error": "Bad request."})
+        owner = chat_owner(email)
+        try:
+            chats = list_chats(owner) if do == "list" else None
+            full = do == "save" and not save_chat(owner, chat_id, data)
+            if do == "delete":
+                delete_chat(owner, chat_id)
+        except Exception as e:  # database unreachable or refused: the reason goes to the server log
+            print(f"Chat database error: {e}", file=sys.stderr, flush=True)
+            return self.send_json(502, {"error": "Could not reach the chat database. Please try again."})
+        if full:
+            return self.send_json(413, {"error": "Your saved chats are full. Delete some old ones."})
+        self.send_json(200, {"chats": chats} if do == "list" else {"ok": True})
 
     def post_chat(self):
         if not session_email(self.headers.get("Cookie")):  # checked before reading a possibly big body
@@ -695,6 +773,8 @@ def self_check():
     # The chat key is shown to the page, so it must differ per user and must not work as a login cookie.
     assert len(chat_key("a@b.co")) == 64 and chat_key("a@b.co") != chat_key("c@d.co")
     assert session_email(f"session={'chats|a@b.co'.encode().hex()}.{chat_key('a@b.co')}") is None
+    # Chats are stored under a signed name: not the email, and not the key that unlocks them.
+    assert chat_owner("a@b.co") not in (chat_key("a@b.co"), chat_owner("c@d.co"))
     print("self-check passed")
 
 
@@ -707,6 +787,8 @@ if __name__ == "__main__":
         client = make_client()
         if not (os.environ.get("MAIL_URL") and os.environ.get("MAIL_KEY")):
             print("No email service set up, so login codes are printed here.", flush=True)
+        if not DATABASE_URL:
+            print("No database set up, so chats can't be saved (see README).", flush=True)
         print(f"MediGuide is running: open http://localhost:{PORT}  (Ctrl+C to stop)", flush=True)
         try:
             ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

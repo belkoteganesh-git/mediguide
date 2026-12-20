@@ -16,3 +16,5 @@ services:
         sync: false  # the Web app URL of mail_script.gs, which emails the login codes (see README)
       - key: MAIL_KEY
         sync: false  # the same password as on the KEY line of mail_script.gs
+      - key: DATABASE_URL
+        sync: false  # the connection string of a free Neon Postgres database, which keeps saved chats (see README)
