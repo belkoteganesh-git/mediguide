@@ -27,7 +27,6 @@ import secrets
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,7 +63,8 @@ CODE_SECONDS = 600  # a code works for 10 minutes
 MAX_TRIES = 5  # wrong guesses before a code stops working
 RESEND_SECONDS = 60
 CODES_PER_HOUR = 30  # for all users together, to protect the free email quota
-EMAIL_RE = re.compile(r"[^@\s]{1,64}@[^@\s]+\.[^@\s]+")
+# The same check as in mail_script.gs: one plain address, no commas or names that would add recipients.
+EMAIL_RE = re.compile(r"[\w.+'-]{1,64}@[\w-]+(\.[\w-]+)+", re.ASCII)
 codes = {}  # email -> {"hash", "expires", "tries", "sent"}; lost on restart, which only means asking again
 sent_times = []  # when codes were sent, for CODES_PER_HOUR
 lock = threading.Lock()  # requests are answered in parallel threads
@@ -366,31 +366,29 @@ def check_code(email, code, now=None):
 
 
 def send_code_email(email, code):
-    """Email the code with Brevo's HTTPS API (Render's free plan blocks SMTP).
+    """Email the code from your own Gmail through the Google Apps Script in mail_script.gs.
 
-    Returns False when no email service is set up: the code then only goes to the server log.
+    Render's free plan blocks the normal email ports, so the code goes to the script over HTTPS.
+    Returns False when no script is set up: the code then only goes to the server log.
     """
-    key, sender = os.environ.get("BREVO_API_KEY"), os.environ.get("EMAIL_FROM")
-    if not (key and sender):
-        # shortcut: without an email service only someone who can read the server log can log in.
-        # Fine for testing at home; set BREVO_API_KEY and EMAIL_FROM for real users (see README).
+    url, key = os.environ.get("MAIL_URL"), os.environ.get("MAIL_KEY")
+    if not (url and key):
+        # shortcut: without the mail script only someone who can read the server log can log in.
+        # Fine for testing at home; set MAIL_URL and MAIL_KEY for real users (see README).
         print(f"[no email service] login code for {email}: {code}", flush=True)
         return False
-    minutes = CODE_SECONDS // 60
-    body = {
-        "sender": {"name": "MediGuide", "email": sender},
-        "to": [{"email": email}],
-        "subject": f"{code} is your MediGuide login code",
-        "textContent": f"Your MediGuide login code is {code}. It expires in {minutes} minutes.\n\n"
-                       "If you didn't ask for it, you can ignore this email.",
-        "htmlContent": f'<p>Your MediGuide login code is</p><p style="font-size:28px;font-weight:bold;'
-                       f'letter-spacing:4px">{code}</p><p>It expires in {minutes} minutes. If you didn\'t '
-                       "ask for it, you can ignore this email.</p>",
-    }
-    request = urllib.request.Request(
-        "https://api.brevo.com/v3/smtp/email", data=json.dumps(body).encode(),
-        headers={"api-key": key, "Content-Type": "application/json", "Accept": "application/json"})
-    urllib.request.urlopen(request, timeout=15).close()  # raises HTTPError if Brevo refuses
+    request = urllib.request.Request(url, data=json.dumps({"key": key, "to": email, "code": code}).encode(),
+                                     headers={"Content-Type": "application/json"})
+    # Google answers with a redirect to the script's reply; urlopen follows it.
+    with urllib.request.urlopen(request, timeout=30) as response:
+        reply = response.read().decode(errors="replace")
+    try:
+        answer = json.loads(reply)
+    except ValueError:  # a Google page instead of the script's answer
+        raise RuntimeError("MAIL_URL gave a web page, not the script's answer. It must be the Web app URL "
+                           "ending in /exec, deployed with access for Anyone.") from None
+    if not (isinstance(answer, dict) and answer.get("ok")):
+        raise RuntimeError(f"the mail script said {answer}")  # e.g. a wrong MAIL_KEY or Gmail's daily limit
     return True
 
 
@@ -485,11 +483,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(429, {"error": why})
         try:
             emailed = send_code_email(email, code)
-        except Exception as e:  # Brevo refused or can't be reached: the reason goes to the server log
+        except Exception as e:  # the mail script refused or can't be reached: the reason goes to the server log
             with lock:
                 codes.pop(email, None)  # so they can ask again straight away
-            detail = e.read().decode(errors="replace")[:300] if isinstance(e, urllib.error.HTTPError) else ""
-            print(f"Could not email a login code: {e} {detail}", file=sys.stderr, flush=True)
+            print(f"Could not email a login code: {e}", file=sys.stderr, flush=True)
             return self.send_json(502, {"error": "Could not send the email right now. Please try again in a few minutes."})
         self.send_json(200, {"ok": True, "emailed": emailed})
 
@@ -636,6 +633,11 @@ def self_check():
     assert new_code("g@h.co", 5001.0)[0] is None, "the hourly limit must hold"
     codes.clear()
     sent_times.clear()
+    # Login emails go to exactly one plain address; Gmail would treat a comma or <...> as more recipients.
+    for ok in ("a@b.co", "first.last+mg@mail.example.in", "o'neil@x-y.org"):
+        assert EMAIL_RE.fullmatch(ok), ok
+    for bad in ("a@b.co,c@d.co", "a@b.co, c", "x <a@b.co>", "a@b", "a b@c.co", "ä@b.co", "a@b.co;c@d.co"):
+        assert not EMAIL_RE.fullmatch(bad), bad
 
     # Session cookies are signed, so they can't be forged or edited, and they expire.
     token = make_session("a@b.co", now=1000.0)
@@ -654,7 +656,7 @@ if __name__ == "__main__":
         sys.exit("Set GEMINI_API_KEY first (see README).")  # exit code 1, so a deploy without the key fails visibly
     else:
         client = make_client()
-        if not (os.environ.get("BREVO_API_KEY") and os.environ.get("EMAIL_FROM")):
+        if not (os.environ.get("MAIL_URL") and os.environ.get("MAIL_KEY")):
             print("No email service set up, so login codes are printed here.", flush=True)
         print(f"MediGuide is running: open http://localhost:{PORT}  (Ctrl+C to stop)", flush=True)
         try:

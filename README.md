@@ -45,14 +45,27 @@ Open a new terminal afterwards so it sees the key. Never put the key in the code
 
 ### Email for login codes
 
-Login codes are emailed through [Brevo](https://www.brevo.com)'s free plan, over its HTTPS API
-(Render's free plan blocks normal email ports). Without it, the code is printed in the
-terminal instead, which is fine at home.
+A small Google Apps Script, `mail_script.gs`, sends the login codes from your own Gmail. It's
+free, needs no card and sends up to 100 codes a day. Render's free plan blocks the normal email
+ports, so the server hands each code to the script over HTTPS. Without it, the code is printed
+in the terminal instead, which is fine at home.
 
-1. Sign up at Brevo and verify the address the codes come from (Senders).
-2. Create an API key (SMTP & API → API keys).
-3. Set `BREVO_API_KEY` to the key and `EMAIL_FROM` to the verified address, the same way as
-   the Gemini key.
+1. Open https://script.google.com, signed in with the Gmail the codes should come from, and
+   click **New project**.
+2. Replace the sample code with everything in `mail_script.gs`. On the `KEY` line, put a long
+   random password between the quotes (`[guid]::NewGuid().ToString('N')` in PowerShell makes
+   one), then save with Ctrl+S.
+3. Click **Deploy > New deployment**, click the gear next to "Select type" and choose
+   **Web app**. Set **Execute as** to **Me** and **Who has access** to **Anyone**, then click
+   **Deploy**.
+4. Click **Authorize access** and pick your account. Google warns that it hasn't verified the
+   app, because it's your own script: click **Advanced**, then **Go to … (unsafe)**, then
+   **Allow**. The script can send email as you, but it can't read your mail.
+5. Copy the **Web app URL** (it ends in `/exec`). Set `MAIL_URL` to it and `MAIL_KEY` to the
+   password from step 2, the same way as the Gemini key.
+
+After editing the script, deploy it again (**Deploy > Manage deployments**, edit, **New
+version**); until then the old version keeps running. The URL stays the same.
 
 ## Run
 
@@ -85,8 +98,11 @@ python app.py --test
    [Environment]::GetEnvironmentVariable('GEMINI_API_KEY','User') | Set-Clipboard
    ```
 
-4. On the service's **Environment** page, add `BREVO_API_KEY` and `EMAIL_FROM`. Render makes
-   `SESSION_SECRET` by itself.
+4. On the service's **Environment** page, add `MAIL_URL` and `MAIL_KEY` (see *Email for login
+   codes*). Render makes `SESSION_SECRET` by itself.
+
+Don't add a card on Render: without one, going over a free limit pauses the site until next
+month instead of billing you.
 
 Every push to `main` redeploys the site. On the free plan it sleeps after 15 minutes without
 visitors, and the next visit takes about a minute to wake it.
@@ -96,9 +112,9 @@ visitors, and the next visit takes about a minute to wake it.
 - `app.py` holds the prompts, the safety checks, the login, the Gemini calls and a small web
   server (Python standard library only). `index.html` is the chat page and `login.html` the
   login page.
-- **Login:** the server emails a 6-digit code that works once, for 10 minutes, with 5 guesses.
-  Then it sets a cookie signed with `SESSION_SECRET` that lasts 7 days. No passwords or user
-  list are stored.
+- **Login:** the server makes a 6-digit code that works once, for 10 minutes, with 5 guesses,
+  and `mail_script.gs` emails it from your Gmail. Then the server sets a cookie signed with
+  `SESSION_SECRET` that lasts 7 days. No passwords or user list are stored.
 - Every typed message first goes through the **privacy guard** and the **emergency check** in
   Python. Emergency numbers appear immediately, before the AI answers.
 - **Files and voice notes** go to Gemini with the message. The browser turns voice notes into
@@ -117,6 +133,10 @@ visitors, and the next visit takes about a minute to wake it.
   languages the AI's own safety rules are the only layer.
 - Files are sent with one message only. Follow-up questions rely on the AI's earlier answer.
 - Logging out clears the cookie in that browser; a copied cookie keeps working until it expires.
+- Gmail lets the script send 100 login codes a day. People who log in see the Gmail address
+  the codes come from; to keep yours private, set the script up in a separate Gmail account.
+- On Gemini's free tier, Google may use what is sent to improve its products, and people may
+  read it. Use sample reports, not real patients' records.
 - Emergency numbers are for India. For other countries, change them in `app.py` (`SYSTEM`) and
   `index.html` (`NOTES`).
 - The backup "lite" models write regional languages less cleanly than the main models.
