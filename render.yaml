@@ -10,3 +10,9 @@ services:
     envVars:
       - key: GEMINI_API_KEY
         sync: false  # Render asks for the key when the Blueprint is created; it never goes in git
+      - key: SESSION_SECRET
+        generateValue: true  # Render makes a random value once; it signs the login cookies
+      - key: BREVO_API_KEY
+        sync: false  # emails the login codes; add it on the service's Environment page
+      - key: EMAIL_FROM
+        sync: false  # the sender address you verified in Brevo

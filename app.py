@@ -9,33 +9,65 @@ Besides normal health questions it has these extras:
   /report    lab results explained in a table                  (healthcare report explanation)
   /simplify  doctor's notes and jargon in simple words         (clinical note summarization)
   /bmi       BMI calculator, worked out in Python without the AI
-  Privacy guard: phone, email and Aadhaar numbers are removed before anything reaches the AI.
+  Files: drag in (or attach) lab reports, prescriptions and scans as photos, PDFs or text.
+  Voice notes: describe the problem out loud; the browser records it and the AI listens.
+  Login: a 6-digit code sent by email, then a signed cookie (no passwords, no user database).
+  Privacy guard: phone, email and Aadhaar numbers are removed from typed text before it reaches the AI.
   Emergency check: crisis words show the 112 / 108 / Tele-MANAS numbers at once.
   Replies in English, Hindi, Kannada, Tamil or Telugu.
 """
+import base64
+import hashlib
+import hmac
+import html
 import json
 import os
 import re
+import secrets
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from google import genai
 from google.genai import errors, types
 
-PORT = int(os.environ.get("PORT", 8001))  # Render sets PORT; at home it is 8001
-# On a host that sets PORT, listen on every interface. At home, only your own computer can
-# connect, so other devices on your Wi-Fi can't use your API key.
-HOST = "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
-PAGE = Path(__file__).parent / "index.html"  # read on every visit, so edits show after a refresh
-MAX_BODY = 200_000  # bytes; a chat request is never this big
+ON_SERVER = "RENDER" in os.environ  # Render always sets RENDER=true; dev tools may set PORT at home too
+PORT = int(os.environ.get("PORT", 8001))  # Render's is 10000
+# On Render, listen on every interface. At home, only your own computer can connect,
+# so other devices on your Wi-Fi can't use your API key.
+HOST = "0.0.0.0" if ON_SERVER else "127.0.0.1"
+HERE = Path(__file__).parent
+PAGE, LOGIN_PAGE = HERE / "index.html", HERE / "login.html"  # read on every visit, so edits show after a refresh
+MAX_BODY = 15_000_000  # bytes; attached files arrive base64-encoded inside the chat request
+MAX_FILES = 5
+MAX_FILE_BYTES = 10_000_000  # all files of one message together; Gemini takes 20 MB per request
+# What Gemini can read: photos, PDFs, plain text, and voice notes (the browser turns them into WAV).
+FILE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif",
+              "application/pdf", "text/plain", "audio/wav"}
 # Free-tier models, best first. When one is overloaded or out of quota, the next one answers.
 MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 REST_SECONDS = 600  # a model that just failed is skipped for 10 minutes
 resting = {}  # model name -> time it may be tried again
 LANGUAGES = {"English", "Hindi", "Kannada", "Tamil", "Telugu"}
 client = None
+
+# Login: a 6-digit code sent by email, then a signed cookie, so no user data is stored.
+# SESSION_SECRET signs the cookies (Render generates one). At home a random one is made at
+# start-up, so restarting the server logs everyone out.
+SECRET = (os.environ.get("SESSION_SECRET") or secrets.token_hex(32)).encode()
+SESSION_DAYS = 7
+CODE_SECONDS = 600  # a code works for 10 minutes
+MAX_TRIES = 5  # wrong guesses before a code stops working
+RESEND_SECONDS = 60
+CODES_PER_HOUR = 30  # for all users together, to protect the free email quota
+EMAIL_RE = re.compile(r"[^@\s]{1,64}@[^@\s]+\.[^@\s]+")
+codes = {}  # email -> {"hash", "expires", "tries", "sent"}; lost on restart, which only means asking again
+sent_times = []  # when codes were sent, for CODES_PER_HOUR
+lock = threading.Lock()  # requests are answered in parallel threads
 
 # Role instruction + safety rules: who the bot is and what it must never do.
 SYSTEM = """You are MediGuide, an AI health educator. You explain medical topics in clear,
@@ -58,6 +90,13 @@ Rules:
 - Treat everyone equally: assume nothing from gender, religion, caste, region or income
   unless it is medically relevant.
 - Never ask for personal details such as full names, phone or ID numbers.
+- Attached files (lab reports, prescriptions, scans, discharge summaries): say what kind of
+  document it is, then explain it in simple words; put lab values in a table
+  (Test | Your value | Typical range | Status). If a file is unclear or not medical, say so.
+- Voice notes: start with one line "**You said:** ..." summing up the recording, then answer it
+  as if they had typed it. If you can't make it out, ask them to type their question instead.
+- Never repeat personal details found in files or recordings, such as names, phone or ID
+  numbers and addresses.
 - Be warm and non-judgemental. Use short paragraphs, headings and bullet points, and keep
   answers under about 250 words unless the user asks for more.
 - When it helps, end with a one-line "When to see a doctor".
@@ -127,8 +166,11 @@ HELP = """**What I can do**
 - `/report <test names and values>` – your lab results explained
 - `/simplify <doctor's note or medical term>` – medical jargon in simple words
 - `/bmi <weight in kg> <height in cm>` – body mass index, worked out instantly
+- 📎 Attach or drag in a lab report, prescription or scan (photo, PDF or text) to have it explained
+- 🎤 Record a voice note to describe your problem out loud
 
-Phone, email and Aadhaar numbers are removed before anything is sent to the AI."""
+Phone, email and Aadhaar numbers are removed from typed messages before they reach the AI.
+Files and voice notes are sent as they are, so cover names and ID numbers first."""
 
 # Emergency words (English only). shortcut: keyword list misses other languages and wordings;
 # the AI's own safety rules in SYSTEM are the second layer. Upgrade to an AI classifier if needed.
@@ -188,8 +230,10 @@ def bmi_reply(arg):
             "- BMI can't tell muscle from fat, so very muscular people can score high and still be healthy.")
 
 
-def build_prompt(message):
+def build_prompt(message, has_files=False):
     """Returns ("say", reply made here without the AI) or ("ask", prompt for the AI)."""
+    if not message:  # only files or a voice note were sent
+        return "ask", "Please look at what I attached and help me with it."
     parts = message.split(None, 1)
     cmd, arg = parts[0], (parts[1].strip() if len(parts) > 1 else "")
     if cmd == "/help":
@@ -197,9 +241,9 @@ def build_prompt(message):
     if cmd == "/bmi":
         return "say", bmi_reply(arg)
     if cmd in TEMPLATES:
-        if not arg:
+        if not arg and not has_files:
             return "say", f"Add some text after the command, for example: `{EXAMPLES[cmd]}`"
-        return "ask", TEMPLATES[cmd].format(text=arg)
+        return "ask", TEMPLATES[cmd].format(text=arg or "(see the attached file)")
     if cmd.startswith("/"):
         return "say", f"Unknown command `{cmd}`. Type `/help` to see what I can do."
     return "ask", message
@@ -256,17 +300,124 @@ def explain_error(e):
     return f"Connection problem: {e}"
 
 
-def parse(body):
-    """Check the browser's JSON and remove personal numbers.
+def sign(text):
+    return hmac.new(SECRET, text.encode(), hashlib.sha256).hexdigest()
 
-    Returns (message, language, history turns, what was removed); raises ValueError if malformed.
+
+def make_session(email, now=None):
+    """Cookie value proving who logged in: email and expiry time (as hex) plus their signature."""
+    payload = f"{email}|{int((now or time.time()) + SESSION_DAYS * 86400)}"
+    return f"{payload.encode().hex()}.{sign(payload)}"
+
+
+def session_email(cookie_header, now=None):
+    """The logged-in email from a Cookie header, or None if missing, tampered with or expired."""
+    for part in (cookie_header or "").split(";"):
+        name, _, token = part.strip().partition("=")
+        if name != "session":
+            continue
+        try:
+            data, sig = token.split(".")
+            payload = bytes.fromhex(data).decode()
+            email, expires = payload.rsplit("|", 1)
+            if hmac.compare_digest(sig.encode(), sign(payload).encode()) and int(expires) > (now or time.time()):
+                return email
+        except ValueError:  # wrong shape, bad hex or bad text: treat as logged out
+            pass
+    return None
+
+
+def cookie(value, max_age):
+    secure = "; Secure" if ON_SERVER else ""  # Render serves HTTPS; at home it's plain http://localhost
+    return f"session={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
+
+
+def code_hash(email, code):
+    return sign(f"code|{email}|{code}")  # codes are kept only as signatures
+
+
+def new_code(email, now):
+    """Make a login code for email. Returns (code, "") or (None, why no code can be sent now)."""
+    with lock:
+        old = codes.get(email)
+        if old and now - old["sent"] < RESEND_SECONDS:
+            return None, "A code was just sent. Please wait a minute before asking for another."
+        sent_times[:] = [t for t in sent_times if now - t < 3600]
+        if len(sent_times) >= CODES_PER_HOUR:
+            return None, "Too many login codes were sent in the last hour. Please try again later."
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        codes[email] = {"hash": code_hash(email, code), "expires": now + CODE_SECONDS, "tries": 0, "sent": now}
+        sent_times.append(now)
+        return code, ""
+
+
+def check_code(email, code, now=None):
+    """True for the right, unexpired code (once); a code stops working after MAX_TRIES wrong guesses."""
+    now = now or time.time()
+    with lock:
+        entry = codes.get(email)
+        if not entry or now > entry["expires"] or entry["tries"] >= MAX_TRIES:
+            return False
+        entry["tries"] += 1
+        if hmac.compare_digest(entry["hash"], code_hash(email, code)):
+            del codes[email]
+            return True
+        return False
+
+
+def send_code_email(email, code):
+    """Email the code with Brevo's HTTPS API (Render's free plan blocks SMTP).
+
+    Returns False when no email service is set up: the code then only goes to the server log.
     """
-    message, language = body.get("message"), body.get("language", "English")
-    history = body.get("history", [])
-    if not isinstance(message, str) or not message.strip() or language not in LANGUAGES:
+    key, sender = os.environ.get("BREVO_API_KEY"), os.environ.get("EMAIL_FROM")
+    if not (key and sender):
+        # shortcut: without an email service only someone who can read the server log can log in.
+        # Fine for testing at home; set BREVO_API_KEY and EMAIL_FROM for real users (see README).
+        print(f"[no email service] login code for {email}: {code}", flush=True)
+        return False
+    minutes = CODE_SECONDS // 60
+    body = {
+        "sender": {"name": "MediGuide", "email": sender},
+        "to": [{"email": email}],
+        "subject": f"{code} is your MediGuide login code",
+        "textContent": f"Your MediGuide login code is {code}. It expires in {minutes} minutes.\n\n"
+                       "If you didn't ask for it, you can ignore this email.",
+        "htmlContent": f'<p>Your MediGuide login code is</p><p style="font-size:28px;font-weight:bold;'
+                       f'letter-spacing:4px">{code}</p><p>It expires in {minutes} minutes. If you didn\'t '
+                       "ask for it, you can ignore this email.</p>",
+    }
+    request = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email", data=json.dumps(body).encode(),
+        headers={"api-key": key, "Content-Type": "application/json", "Accept": "application/json"})
+    urllib.request.urlopen(request, timeout=15).close()  # raises HTTPError if Brevo refuses
+    return True
+
+
+def parse(body):
+    """Check the browser's JSON, decode attached files and remove personal numbers from the text.
+
+    Returns (message, language, history turns, what was removed, file parts for Gemini);
+    raises ValueError if malformed.
+    """
+    message, language = body.get("message", ""), body.get("language", "English")
+    history, files = body.get("history", []), body.get("files", [])
+    if not isinstance(message, str) or not isinstance(language, str) or language not in LANGUAGES:
         raise ValueError("bad message or language")
-    if not isinstance(history, list):
-        raise ValueError("bad history")
+    if not isinstance(history, list) or not isinstance(files, list) or len(files) > MAX_FILES:
+        raise ValueError("bad history or files")
+    parts, total = [], 0
+    for f in files:
+        if not (isinstance(f, dict) and isinstance(f.get("type"), str) and f["type"] in FILE_TYPES
+                and isinstance(f.get("data"), str)):
+            raise ValueError("bad file")
+        data = base64.b64decode(f["data"], validate=True)  # binascii.Error is a ValueError
+        total += len(data)
+        if not data or total > MAX_FILE_BYTES:
+            raise ValueError("empty file or files too big")
+        parts.append({"inline_data": {"mime_type": f["type"], "data": data}})
+    if not message.strip() and not parts:
+        raise ValueError("nothing to send")
     turns = []
     for h in history[-40:]:  # the last 20 exchanges are plenty of context
         if not (isinstance(h, dict) and h.get("role") in ("user", "model") and isinstance(h.get("text"), str)):
@@ -275,32 +426,98 @@ def parse(body):
         text = redact(h["text"])[0] if h["role"] == "user" else h["text"]
         turns.append(turn(h["role"], text))
     message, removed = redact(message.strip())
-    return message, language, turns, removed
+    return message, language, turns, removed, parts
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/":
             return self.send_error(404)
-        page = PAGE.read_bytes()
+        email = session_email(self.headers.get("Cookie"))
+        if email:
+            page = PAGE.read_bytes().replace(b"{{email}}", html.escape(email).encode())
+        else:
+            page = LOGIN_PAGE.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(page)))
+        self.send_header("Cache-Control", "no-store")  # the page depends on who is logged in
         self.end_headers()
         self.wfile.write(page)
 
     def do_POST(self):
-        if self.path != "/chat":
+        routes = {"/auth/code": self.post_code, "/auth/verify": self.post_verify,
+                  "/auth/logout": self.post_logout, "/chat": self.post_chat}
+        if self.path not in routes:
             return self.send_error(404)
+        routes[self.path]()
+
+    def read_json(self, limit):
+        """The request body as a JSON object; raises ValueError if missing, too big or not JSON."""
+        size = int(self.headers.get("Content-Length", 0))
+        if not 0 < size <= limit:
+            raise ValueError("bad size")
+        data = json.loads(self.rfile.read(size))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        return data
+
+    def send_json(self, status, data, set_cookie=None):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def post_code(self):
         try:
-            size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= MAX_BODY:
-                raise ValueError("bad size")
-            message, language, history, removed = parse(json.loads(self.rfile.read(size)))
-        except (ValueError, AttributeError):  # bad JSON, wrong shape, too big
+            email = self.read_json(10_000).get("email")
+        except ValueError:
+            return self.send_json(400, {"error": "Bad request."})
+        email = email.strip().lower() if isinstance(email, str) else ""
+        if len(email) > 254 or not EMAIL_RE.fullmatch(email):
+            return self.send_json(400, {"error": "Please enter a valid email address."})
+        code, why = new_code(email, time.time())
+        if not code:
+            return self.send_json(429, {"error": why})
+        try:
+            emailed = send_code_email(email, code)
+        except Exception as e:  # Brevo refused or can't be reached: the reason goes to the server log
+            with lock:
+                codes.pop(email, None)  # so they can ask again straight away
+            detail = e.read().decode(errors="replace")[:300] if isinstance(e, urllib.error.HTTPError) else ""
+            print(f"Could not email a login code: {e} {detail}", file=sys.stderr, flush=True)
+            return self.send_json(502, {"error": "Could not send the email right now. Please try again in a few minutes."})
+        self.send_json(200, {"ok": True, "emailed": emailed})
+
+    def post_verify(self):
+        try:
+            data = self.read_json(10_000)
+        except ValueError:
+            return self.send_json(400, {"error": "Bad request."})
+        email, code = data.get("email"), data.get("code")
+        email = email.strip().lower() if isinstance(email, str) else ""
+        if not (isinstance(code, str) and check_code(email, re.sub(r"\s", "", code))):
+            return self.send_json(401, {"error": "That code is wrong or has expired. Check it, or ask for a new one."})
+        self.send_json(200, {"ok": True}, cookie(make_session(email), SESSION_DAYS * 86400))
+
+    def post_logout(self):
+        # shortcut: sessions are signed cookies, not stored, so logging out only clears this browser's
+        # cookie and a copied cookie works until it expires. Keep a list of sessions if that matters.
+        self.send_json(200, {"ok": True}, cookie("", 0))
+
+    def post_chat(self):
+        if not session_email(self.headers.get("Cookie")):  # checked before reading a possibly big body
+            return self.send_error(401, "Please log in")
+        try:
+            message, language, history, removed, files = parse(self.read_json(MAX_BODY))
+        except (ValueError, AttributeError):  # bad JSON, wrong shape, bad file, too big
             return self.send_error(400, "Bad request")
 
-        kind, text = build_prompt(message)
+        kind, text = build_prompt(message, has_files=bool(files))
         alerts = emergencies(message)
         # No Content-Length: the reply streams and the connection closes when it is done.
         self.send_response(200)
@@ -320,7 +537,8 @@ class Handler(BaseHTTPRequestHandler):
             # Repeated at the end of the message: a fixed template otherwise wins over the system prompt.
             text += f"\n\nWrite your whole reply in {language}, headings included."
         try:
-            for chunk in stream_reply(client, history + [turn("user", text)], system):
+            question = {"role": "user", "parts": [{"text": text}] + files}  # files go along as inline data
+            for chunk in stream_reply(client, history + [question], system):
                 self.wfile.write(chunk.encode())
         except (BrokenPipeError, ConnectionResetError):
             pass  # the browser closed the tab mid-reply
@@ -353,13 +571,25 @@ def self_check():
     assert build_prompt("/xyz hi")[1].startswith("Unknown command")
     assert build_prompt("What is BP?") == ("ask", "What is BP?")
 
-    msg, lang, turns, removed = parse({
+    assert build_prompt("", has_files=True) == ("ask", "Please look at what I attached and help me with it.")
+    assert "(see the attached file)" in build_prompt("/report", has_files=True)[1]
+
+    msg, lang, turns, removed, files = parse({
         "message": " my number is 9876543210 ", "language": "Kannada",
         "history": [{"role": "user", "text": "mail me at a@b.co"}, {"role": "model", "text": "ok"}]})
     assert msg == "my number is [phone removed]" and lang == "Kannada" and removed == "1 phone number"
-    assert turns == [turn("user", "mail me at [email removed]"), turn("model", "ok")]
-    for bad in ({"message": ""}, {"message": "x", "language": "French"}, {"message": "x", "history": "no"},
-                {"message": "x", "history": [{"role": "system", "text": "x"}]}, {"message": 5}):
+    assert turns == [turn("user", "mail me at [email removed]"), turn("model", "ok")] and files == []
+    pdf = {"type": "application/pdf", "data": base64.b64encode(b"%PDF-1.4 test").decode()}
+    assert parse({"message": "", "files": [pdf]})[4] == [
+        {"inline_data": {"mime_type": "application/pdf", "data": b"%PDF-1.4 test"}}]
+    huge = {"type": "image/png", "data": base64.b64encode(bytes(MAX_FILE_BYTES + 1)).decode()}
+    for bad in ({"message": ""}, {"message": "x", "language": "French"}, {"message": "x", "language": []},
+                {"message": "x", "history": "no"}, {"message": "x", "history": [{"role": "system", "text": "x"}]},
+                {"message": 5}, {"message": "", "files": [{"type": "application/zip", "data": pdf["data"]}]},
+                {"message": "", "files": [{"type": [], "data": pdf["data"]}]},
+                {"message": "", "files": [{"type": "image/png", "data": "not base64!"}]},
+                {"message": "", "files": [{"type": "image/png", "data": ""}]},
+                {"message": "", "files": [pdf] * (MAX_FILES + 1)}, {"message": "", "files": [huge]}):
         try:
             parse(bad)
             raise AssertionError(f"accepted {bad}")
@@ -387,6 +617,33 @@ def self_check():
     assert "".join(stream_reply(FakeClient(), [], "system")) == "Hello"
     assert FakeModels.tried == MODELS[:2] + [MODELS[1]], "a resting model must be skipped"
     resting.clear()
+
+    # Login codes: one per minute, single use, few guesses, and they expire.
+    codes.clear()
+    sent_times.clear()
+    code, why = new_code("a@b.co", 1000.0)
+    assert len(code) == 6 and code.isdigit() and why == ""
+    assert new_code("a@b.co", 1010.0)[0] is None, "a second code within a minute must be refused"
+    assert not check_code("a@b.co", "x", 1020.0) and check_code("a@b.co", code, 1020.0)
+    assert not check_code("a@b.co", code, 1030.0), "a code works only once"
+    code, _ = new_code("c@d.co", 2000.0)
+    for _ in range(MAX_TRIES):
+        check_code("c@d.co", "x", 2001.0)
+    assert not check_code("c@d.co", code, 2002.0), "too many wrong guesses must kill the code"
+    code, _ = new_code("e@f.co", 3000.0)
+    assert not check_code("e@f.co", code, 3001.0 + CODE_SECONDS), "an old code must expire"
+    sent_times[:] = [5000.0] * CODES_PER_HOUR
+    assert new_code("g@h.co", 5001.0)[0] is None, "the hourly limit must hold"
+    codes.clear()
+    sent_times.clear()
+
+    # Session cookies are signed, so they can't be forged or edited, and they expire.
+    token = make_session("a@b.co", now=1000.0)
+    assert session_email(f"theme=dark; session={token}", now=2000.0) == "a@b.co"
+    assert session_email(f"session={token}", now=1001.0 + SESSION_DAYS * 86400) is None
+    forged = "x@y.co|99999999999".encode().hex() + "." + token.split(".")[1]
+    for header in (None, "", f"session={forged}", "session=zz.zz", "session=\u00e9", f"session={token}x"):
+        assert session_email(header, now=2000.0) is None, header
     print("self-check passed")
 
 
@@ -397,6 +654,8 @@ if __name__ == "__main__":
         sys.exit("Set GEMINI_API_KEY first (see README).")  # exit code 1, so a deploy without the key fails visibly
     else:
         client = make_client()
+        if not (os.environ.get("BREVO_API_KEY") and os.environ.get("EMAIL_FROM")):
+            print("No email service set up, so login codes are printed here.", flush=True)
         print(f"MediGuide is running: open http://localhost:{PORT}  (Ctrl+C to stop)", flush=True)
         try:
             ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

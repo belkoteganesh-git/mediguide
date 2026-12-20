@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log in – MediGuide</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #24262b; --muted: #74767c;
+    --line: #e2e0da; --accent: #1f5fa8; --accent-ink: #fff; --error: #a1251b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px;
+    background: var(--bg); color: var(--ink);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  a { color: var(--accent); }
+  .box {
+    width: 100%; max-width: 390px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 16px; padding: 28px; box-shadow: 0 2px 10px rgba(0,0,0,.04);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; margin-bottom: 20px; }
+  .mark {
+    width: 28px; height: 28px; border-radius: 8px; background: var(--accent); color: var(--accent-ink);
+    display: grid; place-items: center; font-size: 15px;
+  }
+  h1 { font: 400 28px/1.2 Georgia, "Times New Roman", serif; margin: 0 0 6px; }
+  p { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+  input {
+    width: 100%; font: inherit; padding: 10px 12px; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px;
+  }
+  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  #code { font-size: 24px; letter-spacing: 8px; text-align: center; }
+  .primary {
+    width: 100%; margin-top: 14px; padding: 10px; border: 0; border-radius: 10px; cursor: pointer;
+    font: inherit; font-weight: 600; background: var(--accent); color: var(--accent-ink);
+  }
+  .primary:disabled { opacity: .5; cursor: default; }
+  .links { display: flex; justify-content: space-between; gap: 10px; margin-top: 14px; }
+  .link { border: 0; background: none; padding: 0; font: inherit; font-size: 14px; color: var(--accent); cursor: pointer; }
+  .link:disabled { color: var(--muted); cursor: default; }
+  .error { color: var(--error); font-size: 14px; margin-top: 12px; }
+  .error:empty { display: none; }
+  .fine { font-size: 12px; text-align: center; margin: 18px 0 0; }
+</style>
+</head>
+<body>
+<main class="box">
+  <div class="brand"><span class="mark" aria-hidden="true">✚</span>MediGuide</div>
+
+  <form id="step1">
+    <h1>Log in</h1>
+    <p>Enter your email and we'll send you a 6-digit code. No password needed.</p>
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="email" required placeholder="you@example.com">
+    <button class="primary" id="sendCode">Send code</button>
+  </form>
+
+  <form id="step2" hidden>
+    <h1>Check your email</h1>
+    <p id="sentTo"></p>
+    <label for="code">6-digit code</label>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required placeholder="000000">
+    <button class="primary" id="verify">Verify and continue</button>
+    <div class="links">
+      <button type="button" class="link" id="back">Use another email</button>
+      <button type="button" class="link" id="resend" disabled>Resend code</button>
+    </div>
+  </form>
+
+  <div class="error" id="error" role="alert"></div>
+  <p class="fine">MediGuide is an AI, not a doctor. In an emergency call <a href="tel:112">112</a>.</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let timer = null;
+
+async function post(url, data) {
+  const res = await fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Something went wrong (error ${res.status}). Please try again.`);
+  return body;
+}
+
+function waitToResend() {  // the server sends at most one code a minute
+  let left = 60;
+  clearInterval(timer);
+  $("resend").disabled = true;
+  $("resend").textContent = `Resend code (${left}s)`;
+  timer = setInterval(() => {
+    left -= 1;
+    $("resend").textContent = left > 0 ? `Resend code (${left}s)` : "Resend code";
+    if (left <= 0) { clearInterval(timer); $("resend").disabled = false; }
+  }, 1000);
+}
+
+async function sendCode() {
+  const email = $("email").value.trim();
+  const result = await post("/auth/code", { email });
+  $("sentTo").textContent = result.emailed
+    ? `We sent a code to ${email}. It works for 10 minutes. If you can't find it, check your spam folder.`
+    : "Email isn't set up on this server yet, so the code was printed in the server log.";
+  $("step1").hidden = true;
+  $("step2").hidden = false;
+  $("code").value = "";
+  $("code").focus();
+  waitToResend();
+}
+
+async function run(button, task) {  // shows errors and stops double clicks
+  $("error").textContent = "";
+  button.disabled = true;
+  try { await task(); } catch (err) { $("error").textContent = err.message; }
+  button.disabled = false;
+}
+
+$("step1").onsubmit = e => { e.preventDefault(); run($("sendCode"), sendCode); };
+$("step2").onsubmit = e => {
+  e.preventDefault();
+  run($("verify"), async () => {
+    await post("/auth/verify", { email: $("email").value.trim(), code: $("code").value });
+    location.replace("/");
+  });
+};
+$("code").oninput = () => {  // a pasted or typed 6-digit code logs in straight away
+  if (/^\d{6}$/.test($("code").value.replace(/\s/g, "")) && !$("verify").disabled) $("step2").requestSubmit();
+};
+$("resend").onclick = async () => {
+  $("error").textContent = "";
+  try { await sendCode(); } catch (err) { $("error").textContent = err.message; }
+};
+$("back").onclick = () => {
+  $("step2").hidden = true;
+  $("step1").hidden = false;
+  $("error").textContent = "";
+  $("email").focus();
+};
+$("email").focus();
+</script>
+</body>
+</html>

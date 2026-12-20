@@ -1,7 +1,8 @@
 # MediGuide – AI Doctor Bot
 
 A chat website that explains health topics in simple words: symptoms, diseases, medicines,
-lab reports, doctor's notes, nutrition, mental health and first aid. Built for the course
+lab reports, doctor's notes, nutrition, mental health and first aid. You can type, record a
+voice note, or drop in a lab report, prescription or scan. Built for the course
 **Prompt Engineering** (V-Sem, CSE-AI & DS, SNPSU) as an example of Module V,
 *Industry Applications: Healthcare*.
 
@@ -17,11 +18,14 @@ lab reports, doctor's notes, nutrition, mental health and first aid. Built for t
 | Medicine info | 💊 Medicine, or `/medicine …` | Structured template; safe dosing rules | II, V |
 | Lab report explainer | 🧪 Lab report, or `/report …` | Report generation: table + summary | V |
 | Doctor's note simplifier | 📝 Simplify, or `/simplify …` | Clinical note summarization | V |
+| Files | 📎, or drag photos, PDFs or text files onto the page | Multimodal prompt: the file plus instructions for explaining it | V |
+| Voice notes | 🎤, speak for up to 2 minutes | Multimodal prompt: audio in, a "You said:" summary first | V |
 | BMI calculator | ⚖️ BMI, or `/bmi 68 172` | Worked out in Python; no AI needed | – |
 | 5 languages | Language menu (English, Hindi, Kannada, Tamil, Telugu) | Controlling the output language | III |
 | Emergency check | Automatic | Rule-based safety layer in front of the AI: 112 / 108 / Tele-MANAS 14416 | IV |
-| Privacy guard | Automatic | Phone, email and Aadhaar numbers removed before sending (data leakage) | IV |
+| Privacy guard | Automatic | Phone, email and Aadhaar numbers removed from typed text; the AI is told never to repeat personal details from files (data leakage) | IV |
 | Bias rule | Automatic | System prompt forbids assumptions from gender, religion, caste, region or income | IV |
+| Login | Email and a 6-digit code | Only logged-in people can use the AI quota | – |
 
 ## Setup
 
@@ -39,6 +43,17 @@ paste the key when asked:
 
 Open a new terminal afterwards so it sees the key. Never put the key in the code.
 
+### Email for login codes
+
+Login codes are emailed through [Brevo](https://www.brevo.com)'s free plan, over its HTTPS API
+(Render's free plan blocks normal email ports). Without it, the code is printed in the
+terminal instead, which is fine at home.
+
+1. Sign up at Brevo and verify the address the codes come from (Senders).
+2. Create an API key (SMTP & API → API keys).
+3. Set `BREVO_API_KEY` to the key and `EMAIL_FROM` to the verified address, the same way as
+   the Gemini key.
+
 ## Run
 
 In the `mediguide` folder:
@@ -47,7 +62,8 @@ In the `mediguide` folder:
 python app.py
 ```
 
-Then open http://localhost:8001.
+Then open http://localhost:8001 and log in with your email. Without an email service, the
+code is printed in the terminal.
 
 Self-check (no AI call, no key needed):
 
@@ -57,8 +73,7 @@ python app.py --test
 
 ## Deploy on Render (free)
 
-`render.yaml` already holds the settings (a free Python web service in Singapore), so the
-only thing to enter is the key:
+`render.yaml` already holds the settings (a free Python web service in Singapore):
 
 1. Push this folder to a GitHub repository.
 2. In the [Render Dashboard](https://dashboard.render.com) click **New > Blueprint**, connect
@@ -70,26 +85,38 @@ only thing to enter is the key:
    [Environment]::GetEnvironmentVariable('GEMINI_API_KEY','User') | Set-Clipboard
    ```
 
+4. On the service's **Environment** page, add `BREVO_API_KEY` and `EMAIL_FROM`. Render makes
+   `SESSION_SECRET` by itself.
+
 Every push to `main` redeploys the site. On the free plan it sleeps after 15 minutes without
-visitors, and the next visit takes about a minute to wake it. The site is public, so anyone
-with the link uses your free Gemini quota.
+visitors, and the next visit takes about a minute to wake it.
 
 ## How it works
 
-- `app.py` holds the prompts, the safety checks, the Gemini calls and a small web server
-  (Python standard library only). `index.html` is the chat page.
-- Every message first goes through the **privacy guard** and the **emergency check** in Python.
-  Emergency numbers appear immediately, before the AI answers.
+- `app.py` holds the prompts, the safety checks, the login, the Gemini calls and a small web
+  server (Python standard library only). `index.html` is the chat page and `login.html` the
+  login page.
+- **Login:** the server emails a 6-digit code that works once, for 10 minutes, with 5 guesses.
+  Then it sets a cookie signed with `SESSION_SECRET` that lasts 7 days. No passwords or user
+  list are stored.
+- Every typed message first goes through the **privacy guard** and the **emergency check** in
+  Python. Emergency numbers appear immediately, before the AI answers.
+- **Files and voice notes** go to Gemini with the message. The browser turns voice notes into
+  16 kHz WAV, a format Gemini always reads. Up to 5 files and 10 MB per message.
 - Replies stream in word by word. Free Gemini models are often busy or out of daily quota, so
   `MODELS` lists four models, best first. A model that fails is skipped for 10 minutes. The
   first reply after a busy spell can take about 30 seconds; the ones after it take a few seconds.
 - The API key stays on the server. Run at home, the server only accepts connections from your
-  own computer; on Render (which sets `PORT`) it accepts visitors from anywhere.
+  own computer; on Render (which sets `RENDER`) it accepts visitors from anywhere.
 
 ## Limits
 
-- The privacy guard does not catch names or addresses.
-- The emergency check matches English words only; the AI's own safety rules are the second layer.
+- The privacy guard does not catch names or addresses, and it can't look inside files or
+  voice notes, so cover personal details before attaching.
+- The emergency check matches typed English words only; for voice notes, files and other
+  languages the AI's own safety rules are the only layer.
+- Files are sent with one message only. Follow-up questions rely on the AI's earlier answer.
+- Logging out clears the cookie in that browser; a copied cookie keeps working until it expires.
 - Emergency numbers are for India. For other countries, change them in `app.py` (`SYSTEM`) and
   `index.html` (`NOTES`).
 - The backup "lite" models write regional languages less cleanly than the main models.
