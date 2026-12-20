@@ -1,0 +1,12 @@
+# Render Blueprint: in the Render Dashboard click New > Blueprint and pick this repo.
+services:
+  - type: web
+    name: mediguide
+    runtime: python
+    plan: free
+    region: singapore  # the closest Render region to India
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false  # Render asks for the key when the Blueprint is created; it never goes in git
