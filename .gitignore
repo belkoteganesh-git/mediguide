@@ -1,0 +1,4 @@
+# Connection strings and other secrets written by `neon init`; never commit them.
+.env
+.neon
+.env.local
