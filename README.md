@@ -26,6 +26,7 @@ voice note, or drop in a lab report, prescription or scan. Built for the course
 | Privacy guard | Automatic | Phone, email and Aadhaar numbers removed from typed text; the AI is told never to repeat personal details from files (data leakage) | IV |
 | Bias rule | Automatic | System prompt forbids assumptions from gender, religion, caste, region or income | IV |
 | Login | Email and a 6-digit code | Only logged-in people can use the AI quota | – |
+| Saved chats | List on the left (☰ on phones): open, 📌 pin, ✏️ rename or 🗑️ delete | Conversation memory: a reopened chat sends its earlier turns back as context; kept encrypted in the user's own browser | II, IV |
 
 ## Setup
 
@@ -115,6 +116,10 @@ visitors, and the next visit takes about a minute to wake it.
 - **Login:** the server makes a 6-digit code that works once, for 10 minutes, with 5 guesses,
   and `mail_script.gs` emails it from your Gmail. Then the server sets a cookie signed with
   `SESSION_SECRET` that lasts 7 days. No passwords or user list are stored.
+- **Saved chats** stay in each user's own browser (`localStorage`), one item per chat, encrypted
+  with AES-GCM. The key comes from the server, made from `SESSION_SECRET` and the email, so
+  someone else using the same browser can't read them, and the server stores nothing. Files and
+  voice notes aren't saved, only their names.
 - Every typed message first goes through the **privacy guard** and the **emergency check** in
   Python. Emergency numbers appear immediately, before the AI answers.
 - **Files and voice notes** go to Gemini with the message. The browser turns voice notes into
@@ -133,6 +138,12 @@ visitors, and the next visit takes about a minute to wake it.
   languages the AI's own safety rules are the only layer.
 - Files are sent with one message only. Follow-up questions rely on the AI's earlier answer.
 - Logging out clears the cookie in that browser; a copied cookie keeps working until it expires.
+- Saved chats live in one browser: they don't follow you to another device, and clearing the
+  browser's data for the site deletes them. A browser keeps about 5 MB per site, roughly 100
+  long chats. Render's free plan has no storage that lasts (its files reset on every restart
+  and its free database is deleted after 30 days), which is why chats aren't kept on the server.
+- If `SESSION_SECRET` changes, chats saved before can't be opened any more. At home it changes
+  on every restart unless you set it yourself.
 - Gmail lets the script send 100 login codes a day. People who log in see the Gmail address
   the codes come from; to keep yours private, set the script up in a separate Gmail account.
 - On Gemini's free tier, Google may use what is sent to improve its products, and people may

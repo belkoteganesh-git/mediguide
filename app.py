@@ -12,6 +12,8 @@ Besides normal health questions it has these extras:
   Files: drag in (or attach) lab reports, prescriptions and scans as photos, PDFs or text.
   Voice notes: describe the problem out loud; the browser records it and the AI listens.
   Login: a 6-digit code sent by email, then a signed cookie (no passwords, no user database).
+  Saved chats: each user's chats stay in their own browser, locked with a key from this server;
+    they can be opened again, renamed, pinned and deleted.
   Privacy guard: phone, email and Aadhaar numbers are removed from typed text before it reaches the AI.
   Emergency check: crisis words show the 112 / 108 / Tele-MANAS numbers at once.
   Replies in English, Hindi, Kannada, Tamil or Telugu.
@@ -55,8 +57,8 @@ LANGUAGES = {"English", "Hindi", "Kannada", "Tamil", "Telugu"}
 client = None
 
 # Login: a 6-digit code sent by email, then a signed cookie, so no user data is stored.
-# SESSION_SECRET signs the cookies (Render generates one). At home a random one is made at
-# start-up, so restarting the server logs everyone out.
+# SESSION_SECRET signs the cookies and makes the keys of saved chats (Render generates one). At home
+# a random one is made at start-up, so restarting the server logs everyone out and hides older chats.
 SECRET = (os.environ.get("SESSION_SECRET") or secrets.token_hex(32)).encode()
 SESSION_DAYS = 7
 CODE_SECONDS = 600  # a code works for 10 minutes
@@ -327,6 +329,14 @@ def session_email(cookie_header, now=None):
     return None
 
 
+def chat_key(email):
+    """The key that locks this user's saved chats in their browser (see index.html).
+
+    The page can read it, so it is signed under its own "chats|" label and can't pass as a cookie or code.
+    """
+    return sign(f"chats|{email}")
+
+
 def cookie(value, max_age):
     secure = "; Secure" if ON_SERVER else ""  # Render serves HTTPS; at home it's plain http://localhost
     return f"session={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
@@ -433,7 +443,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         email = session_email(self.headers.get("Cookie"))
         if email:
-            page = PAGE.read_bytes().replace(b"{{email}}", html.escape(email).encode())
+            page = (PAGE.read_bytes().replace(b"{{email}}", html.escape(email).encode())
+                    .replace(b"{{chatkey}}", chat_key(email).encode()))
         else:
             page = LOGIN_PAGE.read_bytes()
         self.send_response(200)
@@ -646,6 +657,10 @@ def self_check():
     forged = "x@y.co|99999999999".encode().hex() + "." + token.split(".")[1]
     for header in (None, "", f"session={forged}", "session=zz.zz", "session=\u00e9", f"session={token}x"):
         assert session_email(header, now=2000.0) is None, header
+
+    # The chat key is shown to the page, so it must differ per user and must not work as a login cookie.
+    assert len(chat_key("a@b.co")) == 64 and chat_key("a@b.co") != chat_key("c@d.co")
+    assert session_email(f"session={'chats|a@b.co'.encode().hex()}.{chat_key('a@b.co')}") is None
     print("self-check passed")
 
 
