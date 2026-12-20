@@ -415,6 +415,17 @@ def delete_chat(owner, chat_id):
         db.execute("DELETE FROM chats WHERE owner = %s AND id = %s", (owner, chat_id))
 
 
+def db_problem(e):
+    """A chat database error for the server log, without secrets.
+
+    psycopg quotes a malformed DATABASE_URL back in its parse error, which is the plain ProgrammingError
+    (SQL errors are subclasses with their own names), so that one is replaced with a hint.
+    """
+    if type(e).__name__ == "ProgrammingError":
+        return "DATABASE_URL is not a valid connection string; paste Neon's postgresql://... string again"
+    return str(e)
+
+
 def cookie(value, max_age):
     secure = "; Secure" if ON_SERVER else ""  # Render serves HTTPS; at home it's plain http://localhost
     return f"session={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
@@ -618,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
             if do == "delete":
                 delete_chat(owner, chat_id)
         except Exception as e:  # database unreachable or refused: the reason goes to the server log
-            print(f"Chat database error: {e}", file=sys.stderr, flush=True)
+            print(f"Chat database error: {db_problem(e)}", file=sys.stderr, flush=True)
             return self.send_json(502, {"error": "Could not reach the chat database. Please try again."})
         if full:
             return self.send_json(413, {"error": "Your saved chats are full. Delete some old ones."})
@@ -775,6 +786,16 @@ def self_check():
     assert session_email(f"session={'chats|a@b.co'.encode().hex()}.{chat_key('a@b.co')}") is None
     # Chats are stored under a signed name: not the email, and not the key that unlocks them.
     assert chat_owner("a@b.co") not in (chat_key("a@b.co"), chat_owner("c@d.co"))
+
+    # A malformed DATABASE_URL must not reach the log through psycopg's parse error.
+    class ProgrammingError(Exception):  # stands in for psycopg.ProgrammingError
+        pass
+
+    class OperationalError(Exception):
+        pass
+
+    assert "secret" not in db_problem(ProgrammingError('missing "=" after "secret" in connection info string'))
+    assert db_problem(OperationalError("connection refused")) == "connection refused"
     print("self-check passed")
 
 
@@ -789,6 +810,12 @@ if __name__ == "__main__":
             print("No email service set up, so login codes are printed here.", flush=True)
         if not DATABASE_URL:
             print("No database set up, so chats can't be saved (see README).", flush=True)
+        else:
+            try:
+                database().close()  # also makes the chats table
+                print("Chat database connected.", flush=True)
+            except Exception as e:  # the site still runs; only saving chats fails until this is fixed
+                print(f"Chat database error: {db_problem(e)}", flush=True)
         print(f"MediGuide is running: open http://localhost:{PORT}  (Ctrl+C to stop)", flush=True)
         try:
             ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
