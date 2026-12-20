@@ -8,7 +8,7 @@ Besides normal health questions it has these extras:
   /medicine  what a medicine is for, side effects and warnings
   /report    lab results explained in a table                  (healthcare report explanation)
   /simplify  doctor's notes and jargon in simple words         (clinical note summarization)
-  /bmi       BMI calculator, worked out in Python without the AI
+  /bmi       BMI calculator: plain kg and cm worked out in Python, anything else read by the AI
   Files: drag in (or attach) lab reports, prescriptions and scans as photos, PDFs or text.
   Voice notes: describe the problem out loud; the browser records it and the AI listens.
   Login: a 6-digit code sent by email, then a signed cookie (no passwords, no user database).
@@ -151,6 +151,27 @@ Reply in exactly this structure:
 **What you need to do:** the instructions found in the text, as steps
 
 Text: """{text}"""''',
+
+    # Only for input bmi_reply can't read, such as a sentence, feet and inches or pounds.
+    "/bmi": '''Work out the body mass index (BMI) from this message: """{text}"""
+
+Find the weight and the height and convert them to kg and metres (1 lb = 0.4536 kg,
+1 ft = 0.3048 m, 1 inch = 0.0254 m, 1 cm = 0.01 m), keeping three decimals for metres. If one of
+them is missing or unclear, ask for it in one short sentence and stop. If the person is under 18,
+explain that a child's BMI is read on age-based growth charts and suggest asking their doctor.
+Otherwise reply in exactly this structure, with the healthy weights rounded to whole kg, where
+<category> is Underweight (below 18.5), Normal weight (18.5 to 24.9), Overweight (25 to 29.9) or
+Obese (30 or more):
+
+<weight> kg ÷ (<height> m)² = <BMI to one decimal>
+
+**Your BMI: <BMI>** (<category>)
+
+A healthy weight for this height is about **<18.5 × height²>-<24.9 × height²> kg**.
+
+- BMI is for adults; children need age-based growth charts.
+- In India, doctors often use lower cut-offs: overweight from 23 and obese from 25.
+- BMI can't tell muscle from fat, so very muscular people can score high and still be healthy.''',
 }
 
 EXAMPLES = {
@@ -158,6 +179,7 @@ EXAMPLES = {
     "/medicine": "/medicine paracetamol",
     "/report": "/report Hemoglobin 10.2 g/dL, Platelets 1.4 lakh",
     "/simplify": "/simplify Pt c/o SOB on exertion, adv ECG",
+    "/bmi": "/bmi 68 172",
 }
 
 HELP = """**What I can do**
@@ -167,7 +189,7 @@ HELP = """**What I can do**
 - `/medicine <name>` – uses, side effects and warnings
 - `/report <test names and values>` – your lab results explained
 - `/simplify <doctor's note or medical term>` – medical jargon in simple words
-- `/bmi <weight in kg> <height in cm>` – body mass index, worked out instantly
+- `/bmi <weight> <height>` – body mass index; kg and cm work out instantly, feet or pounds work too
 - 📎 Attach or drag in a lab report, prescription or scan (photo, PDF or text) to have it explained
 - 🎤 Record a voice note to describe your problem out loud
 
@@ -213,14 +235,21 @@ def emergencies(text):
     return [kind for kind, pattern in EMERGENCY.items() if pattern.search(text)]
 
 
+# Plain "68 172" or "68 kg, 172 cm": weight first, then height.
+BMI_NUMBERS = re.compile(r"(\d+(?:\.\d+)?)\s*(?:kgs?)?[\s,]+(\d+(?:\.\d+)?)\s*(?:cms?)?", re.IGNORECASE)
+
+
 def bmi_reply(arg):
-    """BMI worked out locally: no AI call needed for plain arithmetic."""
-    try:
-        weight, height = (float(x) for x in arg.replace(",", " ").split())
-    except ValueError:
-        return "Usage: `/bmi <weight in kg> <height in cm>`, for example `/bmi 68 172`"
+    """BMI worked out locally for a plain weight and height: no AI call needed for plain arithmetic.
+
+    Returns None for anything else (a sentence, feet, pounds, metres), which the AI then reads.
+    """
+    numbers = BMI_NUMBERS.fullmatch(arg.strip())
+    if not numbers:
+        return None
+    weight, height = float(numbers[1]), float(numbers[2])
     if not (2 <= weight <= 400 and 40 <= height <= 260):
-        return "Please give weight in **kg** and height in **cm**, for example `/bmi 68 172`."
+        return None  # e.g. a height in metres or feet, which the AI can convert
     m = height / 100
     bmi = weight / m ** 2
     category = ("Underweight" if bmi < 18.5 else "Normal weight" if bmi < 25
@@ -240,8 +269,8 @@ def build_prompt(message, has_files=False):
     cmd, arg = parts[0], (parts[1].strip() if len(parts) > 1 else "")
     if cmd == "/help":
         return "say", HELP
-    if cmd == "/bmi":
-        return "say", bmi_reply(arg)
+    if cmd == "/bmi" and (reply := bmi_reply(arg)):  # plain numbers: worked out here, no AI needed
+        return "say", reply
     if cmd in TEMPLATES:
         if not arg and not has_files:
             return "say", f"Add some text after the command, for example: `{EXAMPLES[cmd]}`"
@@ -569,8 +598,13 @@ def self_check():
     assert emergencies("What causes migraines?") == []
 
     assert "**Your BMI: 22.9** (Normal weight)" in bmi_reply("70 175")
-    assert bmi_reply("seventy").startswith("Usage")
-    assert "**cm**" in bmi_reply("68 1.72")  # height typed in metres
+    assert "**Your BMI: 21.7**" in bmi_reply("72kg, 182 cm")
+    # Anything but plain kg and cm goes to the AI with the /bmi template instead of an error.
+    for unclear in ("seventy", "68 1.72", "182cm 72kg", "Weight is 72 kgs and height is 182cm", "5 ft 11 in, 160 lb"):
+        assert bmi_reply(unclear) is None, unclear
+        kind, prompt = build_prompt(f"/bmi {unclear}")
+        assert kind == "ask" and unclear in prompt, unclear
+    assert build_prompt("/bmi") == ("say", "Add some text after the command, for example: `/bmi 68 172`")
 
     assert build_prompt("/help") == ("say", HELP)
     assert build_prompt("/medicine")[0] == "say"

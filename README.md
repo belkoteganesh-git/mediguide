@@ -20,7 +20,7 @@ voice note, or drop in a lab report, prescription or scan. Built for the course
 | Doctor's note simplifier | 📝 Simplify, or `/simplify …` | Clinical note summarization | V |
 | Files | 📎, or drag photos, PDFs or text files onto the page | Multimodal prompt: the file plus instructions for explaining it | V |
 | Voice notes | 🎤, speak for up to 2 minutes | Multimodal prompt: audio in, a "You said:" summary first | V |
-| BMI calculator | ⚖️ BMI, or `/bmi 68 172` | Worked out in Python; no AI needed | – |
+| BMI calculator | ⚖️ BMI, or `/bmi 68 172` | Plain kg and cm are worked out in Python with no AI; anything else (a sentence, feet, pounds) goes to the AI with a fixed template that shows its working | II |
 | 5 languages | Language menu (English, Hindi, Kannada, Tamil, Telugu) | Controlling the output language | III |
 | Emergency check | Automatic | Rule-based safety layer in front of the AI: 112 / 108 / Tele-MANAS 14416 | IV |
 | Privacy guard | Automatic | Phone, email and Aadhaar numbers removed from typed text; the AI is told never to repeat personal details from files (data leakage) | IV |
